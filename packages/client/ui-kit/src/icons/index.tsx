@@ -77,7 +77,6 @@ import {
   OpenNewWindow as IconoirOpenNewWindow,
   Page as IconoirPage,
   PageEdit as IconoirPageEdit,
-  EmptyPage as IconoirEmptyPage,
   Palette as IconoirPalette,
   Pentagon as IconoirPentagon,
   Pin as IconoirPin,
@@ -305,7 +304,32 @@ export const Download = createIcon(IconoirDownload, 'Download');
 export const Eye = createIcon(IconoirEye, 'Eye');
 export const EyeOff = createIcon(IconoirEyeClosed, 'EyeOff');
 export const File = createIcon(IconoirPage, 'File');
-export const FileBlank = createIcon(IconoirEmptyPage, 'FileBlank');
+/** An empty sheet with soft corners, one of them folded. */
+export function FileBlank({
+  size,
+  width,
+  height,
+  strokeWidth = 1.5,
+  ...props
+}: IconProps) {
+  return (
+    <svg
+      width={width ?? size ?? '1.5em'}
+      height={height ?? size ?? '1.5em'}
+      viewBox='0 0 24 24'
+      fill='none'
+      stroke='currentColor'
+      strokeWidth={strokeWidth}
+      strokeLinecap='round'
+      strokeLinejoin='round'
+      {...props}
+    >
+      <path d='M13.26 2.5H7.5a3 3 0 0 0-3 3v13a3 3 0 0 0 3 3h9a3 3 0 0 0 3-3V8.74a3 3 0 0 0-.88-2.12l-3.24-3.24a3 3 0 0 0-2.12-.88Z' />
+      <path d='M14 2.6v3.9A1.5 1.5 0 0 0 15.5 8h3.9' />
+    </svg>
+  );
+}
+FileBlank.displayName = 'FileBlank';
 export const FileUp = createIcon(IconoirSubmitDocument, 'FileUp');
 export const Folder = createIcon(IconoirFolder, 'Folder');
 export const FlipHorizontal2 = createIcon(IconoirFlip, 'FlipHorizontal2');
@@ -568,6 +592,32 @@ export function Compose({
     </svg>
   );
 }
+
+/** A speech bubble with soft corners, as large as `Home` and `Search` beside it. */
+export function Chat({
+  size,
+  width,
+  height,
+  strokeWidth = 1.5,
+  ...props
+}: IconProps) {
+  return (
+    <svg
+      width={width ?? size ?? '1.5em'}
+      height={height ?? size ?? '1.5em'}
+      viewBox='0 0 24 24'
+      fill='none'
+      stroke='currentColor'
+      strokeWidth={strokeWidth}
+      strokeLinecap='round'
+      strokeLinejoin='round'
+      {...props}
+    >
+      <path d='M7.5 3h9A4.5 4.5 0 0 1 21 7.5v5.6a4.5 4.5 0 0 1-4.5 4.5h-3.4l-3.92 3.26c-.56.45-1.4.06-1.4-.67V17.6H7.5A4.5 4.5 0 0 1 3 13.1V7.5A4.5 4.5 0 0 1 7.5 3Z' />
+    </svg>
+  );
+}
+Chat.displayName = 'Chat';
 
 type Corner = 'tl' | 'tr' | 'bl' | 'br';
 
