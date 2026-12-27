@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { resolvePinnedTextRange } from '@repo/engine/nodes';
 import { parseBindingTargetKey } from '@repo/engine/tokens';
 import { WorkspaceTesting } from '@repo/workspace/testing';
@@ -6,6 +6,7 @@ import type { WorkspaceDoc } from '@repo/workspace';
 import type { CrystalPatchOp } from '../../src/diff/patch';
 import { diff } from '../../src/diff/diff';
 import { parse } from '../../src/text/parse';
+import { printSubtree } from '../../src/text/print';
 import { applyPatch } from '../../src/scene/applyPatch';
 import { fromWorkspace } from '../../src/scene/fromWorkspace';
 
@@ -73,6 +74,148 @@ it('updates dependent expressions together with their token, including undo and 
   ).toEqual({ type: 'spacing', source: '8' });
   doc.undo.redo();
   expect(gap('card')).toBe(32);
+});
+
+it("keeps a bound height through an agent's echo, and resolves one on a new element", async () => {
+  await seed(
+    '<Tokens id="base" name="Base">size.row: sizing = "56"</Tokens>',
+    `<Frame id="card" x={0} y={0} w={200} h={100}><Rect id="bar" x={0} y={0} w={10} h={56} bind={{"transform:height":{"source":"{size.row}"}}} /></Frame>`,
+  );
+  const before = fromWorkspace(doc);
+  const shown = printSubtree(before, 'card', '', {
+    agentSyntax: 'css',
+    inlineReferences: true,
+  });
+  expect(shown).toContain("h='{size.row}'");
+  const read = parse(
+    `${shown.replace('</Frame>', '')}<Rect id="new" x={20} y={0} w={10} h="{size.row}" /></Frame>`,
+    {
+      mode: 'strict',
+      dialect: 'agent',
+      fragment: { pageId: 'p', parentId: null },
+      sourceDocuments: [before],
+    },
+  );
+  expect(read.diagnostics).toEqual([]);
+  const patch = diff(before, {
+    ...before,
+    nodes: read.doc.nodes,
+    childOrder: read.doc.childOrder,
+  });
+  // The echo of `card` and `bar` is no change: only the new element is written.
+  expect(patch.map((op) => op.op)).toEqual(['add']);
+  expect(
+    (
+      await applyPatch(doc, patch, {
+        label: 'Echo',
+        authority: { kind: 'agent' },
+      })
+    ).rejected,
+  ).toEqual([]);
+  const after = fromWorkspace(doc);
+  for (const id of ['bar', 'new'])
+    expect(after.nodes.get(id)?.attrs).toMatchObject({
+      h: 56,
+      bind: { 'transform:height': { source: '{size.row}' } },
+    });
+});
+
+describe('an agent binds w and h to a Token', () => {
+  const at = (x: number, y: number) =>
+    `{"x":${x},"y":${y},"handleIn":null,"handleOut":null,"vertexType":"straight"}`;
+  const line = (id: string, size: string) =>
+    `<Path id="${id}" x={0} y={0} ${size} subPaths={[{"closed":false,"vertices":[${at(2, 2)},${at(12, 12)}]}]} />`;
+  const plain = (size: number) => `w={${size}} h={${size}}`;
+  const bound = `w='{size.a}' h='{size.a}'`;
+
+  /** What an agent's write of these elements' own attributes makes of the document. */
+  async function write(text: string) {
+    const before = fromWorkspace(doc);
+    const read = parse(text, {
+      mode: 'strict',
+      dialect: 'agent',
+      fragment: { pageId: 'p', parentId: null },
+      sourceDocuments: [before],
+    });
+    expect(read.diagnostics).toEqual([]);
+    const patch = diff(before, {
+      ...before,
+      nodes: new Map([...before.nodes, ...read.doc.nodes]),
+    });
+    const result = await applyPatch(doc, patch, {
+      label: 'Agent',
+      authority: { kind: 'agent' },
+    });
+    expect(result.rejected).toEqual([]);
+    return patch;
+  }
+  const shown = (id: string) =>
+    printSubtree(fromWorkspace(doc), id, '', {
+      agentSyntax: 'css',
+      inlineReferences: true,
+    });
+  const attrs = (id: string) => fromWorkspace(doc).nodes.get(id)!.attrs;
+  const ends = (id: string) =>
+    (
+      attrs(id).subPaths as unknown as {
+        vertices: { x: number; y: number }[];
+      }[]
+    )[0]!.vertices.map(({ x, y }) => [x, y]);
+
+  it('scales a Path with its box, and back when a number replaces the Token', async () => {
+    await seed(
+      '<Tokens id="base" name="Base">size.a: sizing = "56"</Tokens>',
+      line('glyph', plain(14)),
+    );
+    await write(shown('glyph').replace(plain(14), bound));
+    expect(attrs('glyph')).toMatchObject({
+      w: 56,
+      h: 56,
+      bind: {
+        'transform:width': { source: '{size.a}' },
+        'transform:height': { source: '{size.a}' },
+      },
+    });
+    expect(ends('glyph')).toEqual([
+      [8, 8],
+      [48, 48],
+    ]);
+    expect(shown('glyph')).toContain(bound);
+    expect(await write(shown('glyph'))).toEqual([]);
+    await write(shown('glyph').replace(bound, plain(28)));
+    expect(attrs('glyph')).not.toHaveProperty('bind');
+    expect(ends('glyph')).toEqual([
+      [4, 4],
+      [24, 24],
+    ]);
+  });
+
+  it('binds beside a Token whose value its type cannot read', async () => {
+    await seed(
+      '<Tokens id="base" name="Base">size.a: sizing = "56"\nsize.odd: sizing = "12pt"</Tokens>',
+      line('glyph', plain(14)),
+    );
+    await write(shown('glyph').replace(plain(14), bound));
+    expect(attrs('glyph')).toMatchObject({ w: 56, h: 56 });
+    expect(shown('glyph')).toContain(bound);
+  });
+
+  it('scales what a Group holds with its box', async () => {
+    await seed(
+      '<Tokens id="base" name="Base">size.a: sizing = "56"</Tokens>',
+      `<Group id="icon" x={5} y={5} ${plain(14)}>${line('stroke', plain(14))}<Rect id="dot" x={7} y={0} w={7} h={7} /></Group>`,
+    );
+    const icon = `<Group id="icon" x={5} y={5} ${bound} />`;
+    await write(icon);
+    expect(attrs('icon')).toMatchObject({ x: 5, y: 5, w: 56, h: 56 });
+    expect(attrs('stroke')).toMatchObject({ x: 0, y: 0, w: 56, h: 56 });
+    expect(ends('stroke')).toEqual([
+      [8, 8],
+      [48, 48],
+    ]);
+    expect(attrs('dot')).toMatchObject({ x: 28, y: 0, w: 28, h: 28 });
+    expect(await write(shown('icon'))).toEqual([]);
+  });
 });
 
 it('resolves the fallback set after a status change or set removal', async () => {
@@ -186,7 +329,7 @@ it.each([
   ['compact', false],
   ['compact', true],
 ] as const)(
-  "writes a binding declared on a locked layer: a lock protects the canvas, not the document (%s, sliced %s)",
+  'writes a binding declared on a locked layer: a lock protects the canvas, not the document (%s, sliced %s)',
   async (backend, sliced) => {
     await seed(
       '<Tokens id="base" name="Base">space.base: spacing = "8"\nspace.wide: spacing = "24"</Tokens>',

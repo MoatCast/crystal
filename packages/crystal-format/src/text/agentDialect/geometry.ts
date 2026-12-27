@@ -1,6 +1,7 @@
 import type { NodeType } from '@repo/engine/nodes';
 import { sameCanonical } from '../../model/canonical';
 import type { CrystalAttrValue, CrystalAttrs } from '../../model/types';
+import { inlineReference } from '../inlineReferences';
 import { refused, type AgentAttrError } from './diagnostics';
 
 /**
@@ -162,7 +163,9 @@ export function lowerSizeKeywords(
   const textHugs: Partial<Record<SizeAxis, boolean>> = {};
   for (const axis of ['w', 'h'] as const) {
     const value = attrs[axis];
-    if (typeof value !== 'string') continue;
+    // No keyword: parse resolves a Token reference first (`resolveSizeReferences`), and the
+    // print side reads one here when it checks a path's spelling.
+    if (typeof value !== 'string' || inlineReference(value) !== null) continue;
     out ??= { ...attrs };
     delete out[axis];
     if (!(SIZE_KEYWORDS as readonly string[]).includes(value)) {
@@ -273,10 +276,10 @@ export function printLaidOutGeometry(
 ): CrystalAttrs {
   const flow = inLayoutFlow(attrs, parentLayout) === true;
   const out: Record<string, CrystalAttrValue> = { ...attrs };
-  if (flow) {
-    delete out.x;
-    delete out.y;
-  }
+  // A bound position still prints as its Token: leaving it out would drop the binding.
+  if (flow)
+    for (const attr of ['x', 'y'])
+      if (inlineReference(attrs[attr]) === null) delete out[attr];
   const choices = (axis: SizeAxis): readonly (SizeKeyword | undefined)[] =>
     // A number, or nothing yet (a laid-out size read without its source).
     (attrs[axis] === undefined || typeof attrs[axis] === 'number') &&

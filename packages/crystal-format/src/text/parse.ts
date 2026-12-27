@@ -36,6 +36,10 @@ import { isAgentOnlyAttr, readAgentAttrs } from './agentDialect/agentAttrs';
 import { agentExpected } from './agentDialect/keywords';
 import { reconcileWithSource } from './agentDialect/reconcile';
 import {
+  resolveSizeReferences,
+  type SizeTokens,
+} from './agentDialect/sizeReferences';
+import {
   splitTextTypography,
   textLiteralsWithoutRuns,
 } from './agentDialect/typography';
@@ -251,6 +255,11 @@ export function parse(text: string, options: ParseOptions): ParseResult {
   const nodes = new Map<string, CrystalNode>();
   const childOrder = new Map<string, string[]>();
   let baseFontSize = 16;
+  /** The base font size Tokens resolve with: a fragment's is its first source document's. */
+  const tokenBaseFontSize = (): number =>
+    options.fragment
+      ? (options.sourceDocuments?.[0]?.baseFontSize ?? baseFontSize)
+      : baseFontSize;
   const tokenSets: CrystalTokenSet[] = [];
   const themeGroups: CrystalThemeGroup[] = [];
   const programs: ProgramDefinition[] = [];
@@ -282,6 +291,14 @@ export function parse(text: string, options: ParseOptions): ParseResult {
   }[] = [];
   let produced = 0;
   const inFragment = options.fragment !== undefined;
+  /**
+   * The Tokens each size reference reaches, by reference, made as the text is read. A whole
+   * document's `<Tokens>` and `<Themes>` come before its pages, as `print` writes them.
+   */
+  const sizeTokens = new Map<
+    string,
+    ReturnType<typeof createTextTokenContext>
+  >();
   // A fragment's anchor occupies stack[0] but was never opened by any text in `text`: no
   // closing tag may pop it, and nothing above it may be treated as "still open" at EOF.
   const floor = inFragment ? 1 : 0;
@@ -453,17 +470,50 @@ export function parse(text: string, options: ParseOptions): ParseResult {
     }
     const fallback = sourceNode(id);
     let agentRead: ReturnType<typeof readAgentAttrs> | undefined;
+    let resolvedSizes: CrystalAttrs = {};
     if (dialect === 'agent') {
       const parentCrossAxis = wrappedCrossAxis(parent?.attrs);
-      agentRead = readAgentAttrs(type, attrs, {
+      const written: CrystalNode = {
+        id,
+        type,
+        pageId: at.pageId,
+        parentId: at.parentId,
+        attrs,
+        text: null,
+      };
+      const tokensFor = (reference: string): SizeTokens => {
+        let context = sizeTokens.get(reference);
+        if (!context) {
+          try {
+            context = createTextTokenContext(
+              { baseFontSize, nodes, tokenSets, themeGroups },
+              options.sourceDocuments,
+              inFragment,
+              reference,
+            );
+          } catch (error) {
+            return {
+              problem: error instanceof Error ? error.message : String(error),
+            };
+          }
+          sizeTokens.set(reference, context);
+        }
+        return {
+          snapshot: context.forNode(written),
+          baseFontSize: tokenBaseFontSize(),
+        };
+      };
+      const sizes = resolveSizeReferences(attrs, fallback?.attrs, tokensFor);
+      resolvedSizes = sizes.resolved;
+      agentRead = readAgentAttrs(type, sizes.attrs, {
         id,
         ...(fallback ? { source: fallback.attrs } : {}),
         tag: tag.name,
         parentLayout,
         ...(parentCrossAxis ? { parentCrossAxis } : {}),
       });
-      attrs = { ...agentRead.attrs };
-      for (const error of agentRead.diagnostics)
+      attrs = { ...agentRead.attrs, ...sizes.references };
+      for (const error of [...sizes.errors, ...agentRead.diagnostics])
         reportAgentError(error, tag.start);
       for (const note of agentRead.notes)
         ignored.push({
@@ -523,7 +573,10 @@ export function parse(text: string, options: ParseOptions): ParseResult {
         ...(afterLowering && 'stroke' in deferred ? { afterLowering } : {}),
         ...(agentRead ? { spelled: agentRead.spelled } : {}),
       });
-    const lowered = lowerInlineReferences(attrs, fallback?.attrs);
+    const lowered = lowerInlineReferences(attrs, {
+      ...fallback?.attrs,
+      ...resolvedSizes,
+    });
     for (const error of lowered.errors)
       report('syntax', error.message, tag.start, {
         nodeId: id,
@@ -1230,9 +1283,7 @@ export function parse(text: string, options: ParseOptions): ParseResult {
           node: { ...current, attrs: { ...current.attrs, ...deferred.attrs } },
           fallback,
           tokenSnapshot: context.forNode(current),
-          baseFontSize: options.fragment
-            ? (options.sourceDocuments?.[0]?.baseFontSize ?? baseFontSize)
-            : baseFontSize,
+          baseFontSize: tokenBaseFontSize(),
         });
         const lowered = lowerInlineReferences(
           composite.node.attrs,
@@ -1316,6 +1367,7 @@ export function parse(text: string, options: ParseOptions): ParseResult {
       context?.dispose();
     }
   }
+  for (const context of sizeTokens.values()) context.dispose();
   const ok = diagnostics.length === 0 || (lenient && produced > 0);
   return {
     doc,
