@@ -1,6 +1,10 @@
+import { execFile } from 'node:child_process';
+import { constants } from 'node:fs';
 import {
+  chmod,
   mkdir,
   mkdtemp,
+  open,
   realpath,
   rm,
   symlink,
@@ -10,7 +14,8 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { promisify } from 'node:util';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
@@ -18,7 +23,10 @@ import {
   ListRootsRequestSchema,
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
-import type { JsonObject } from '@repo/api-contracts/mcp-host/relay';
+import {
+  McpToolError,
+  type JsonObject,
+} from '@repo/api-contracts/mcp-host/relay';
 import {
   LOCAL_ASSET_LIMITS,
   LocalAssetFilesSchema,
@@ -32,6 +40,11 @@ import {
   createMcpServer,
   type DesignMcpRuntime,
 } from '../src/registerServer.js';
+
+vi.mock('node:fs/promises', async (original) => {
+  const real = await original<typeof import('node:fs/promises')>();
+  return { ...real, open: vi.fn(real.open) };
+});
 
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9a0AAAAASUVORK5CYII=',
@@ -168,6 +181,171 @@ describe('readLocalAssets', () => {
     expect(ops[1]!.unread).toMatch(/No file .*Check the path/);
     expect(filesOf(args, 2)[0]!.name).toBe('logo.svg');
     expect(ops[3]).toEqual({ op: 'set', id: 'a', text: '<Frame id="a" />' });
+  });
+
+  describe('something it cannot open or read', () => {
+    /** The reason the op carries, with the edit's other op beside it untouched. */
+    const reasonFor = async (
+      op: JsonObject,
+      fetchImpl?: typeof fetch,
+    ): Promise<string> => {
+      const set = { op: 'set', id: 'a', text: '<Frame id="a" />' };
+      const source: LocalAssetPolicy = {
+        ...policy(),
+        ...(fetchImpl ? { fetch: fetchImpl } : {}),
+      };
+      const args = await readLocalAssets(
+        'edit',
+        edit({ op: 'asset', ...op }, set),
+        source,
+        signal,
+        { unreadOps: true },
+      );
+      const [asset, other] = args.ops as JsonObject[];
+      expect(asset).not.toHaveProperty('files');
+      expect(other).toEqual(set);
+      // Tools from before `unread` refuse the whole call, for the same reason.
+      const refusal = await readLocalAssets(
+        'edit',
+        edit({ op: 'asset', ...op }, set),
+        source,
+        signal,
+      ).catch((error: unknown) => error);
+      expect(refusal).toBeInstanceOf(McpToolError);
+      expect((refusal as Error).message).toBe(asset!.unread);
+      return asset!.unread as string;
+    };
+    // Permission bits do not bind root, and Windows has neither them nor FIFOs.
+    const posixUser = process.platform !== 'win32' && process.getuid?.() !== 0;
+
+    it.runIf(posixUser)(
+      'skips a file the system refuses to open, without saying where it lies',
+      async () => {
+        const path = join(project, 'locked.png');
+        await writeFile(path, PNG);
+        await chmod(path, 0o000);
+        const reason = await reasonFor({ path });
+        expect(reason).toMatch(/^locked\.png cannot be read: .*refused access/);
+        expect(reason).not.toContain(project);
+      },
+    );
+
+    it.runIf(posixUser)(
+      'skips a folder the system refuses to list, and a file inside it',
+      async () => {
+        const folder = join(project, 'locked');
+        await mkdir(folder);
+        await writeFile(join(folder, 'a.png'), PNG);
+        await chmod(folder, 0o000);
+        try {
+          for (const [path, name] of [
+            [folder, 'locked'],
+            [join(folder, 'a.png'), 'a.png'],
+          ] as const) {
+            const reason = await reasonFor({ path });
+            expect(reason).toMatch(/cannot be read: .*refused access/);
+            expect(reason.startsWith(`${name} `)).toBe(true);
+            expect(reason).not.toContain(project);
+          }
+        } finally {
+          await chmod(folder, 0o700);
+        }
+      },
+    );
+
+    it.runIf(process.platform !== 'win32')(
+      'refuses a named pipe at once instead of waiting for a writer',
+      async () => {
+        const path = join(project, 'pipe.png');
+        await promisify(execFile)('mkfifo', [path]);
+        expect(await reasonFor({ path })).toBe('pipe.png is not a file.');
+      },
+    );
+
+    it('skips a download that breaks off part-way', async () => {
+      const url = 'https://example.com/logo.png';
+      const broken = async () =>
+        new Response(
+          new ReadableStream({
+            start: (controller) => controller.enqueue(PNG.subarray(0, 8)),
+            pull: (controller) => controller.error(new TypeError('terminated')),
+          }),
+        );
+      expect(await reasonFor({ url }, broken)).toBe(
+        `Could not download ${url}.`,
+      );
+    });
+  });
+
+  it.each([
+    ['before it answers', false, false],
+    ['before it answers, skipping unread ops', false, true],
+    ['during the body', true, false],
+    ['during the body, skipping unread ops', true, true],
+  ])(
+    'ends a download with the abort when the call is aborted %s',
+    async (_, answers, unreadOps) => {
+      const call = new AbortController();
+      const reason = new Error('the call was stopped');
+      const hangs: typeof fetch = async (_url, init) => {
+        const aborted = new Promise<never>((_resolve, reject) =>
+          init!.signal!.addEventListener('abort', () => reject(reason)),
+        );
+        setTimeout(() => call.abort(reason), 0);
+        if (!answers) return aborted;
+        return new Response(
+          new ReadableStream({
+            start: (controller) => controller.enqueue(PNG.subarray(0, 8)),
+            pull: () => aborted,
+          }),
+        );
+      };
+      await expect(
+        readLocalAssets(
+          'edit',
+          edit({ op: 'asset', url: 'https://example.com/logo.png' }),
+          { ...policy(), fetch: hangs },
+          call.signal,
+          { unreadOps },
+        ),
+      ).rejects.toBe(reason);
+    },
+  );
+
+  it.runIf(process.platform !== 'win32')(
+    'waits for a file whose open would block, as a plain open does',
+    async () => {
+      const path = join(project, 'brand', 'logo.svg');
+      const leased = Object.assign(new Error('would block'), {
+        code: 'EAGAIN',
+      });
+      vi.mocked(open).mockClear().mockRejectedValueOnce(leased);
+      const args = await readLocalAssets(
+        'edit',
+        edit({ op: 'asset', path }),
+        policy(),
+        signal,
+      );
+      expect(filesOf(args)[0]!.name).toBe('logo.svg');
+      expect(vi.mocked(open).mock.calls).toEqual([
+        [path, constants.O_RDONLY | constants.O_NONBLOCK],
+        [path, constants.O_RDONLY],
+      ]);
+    },
+  );
+
+  it('names a download by its url as written when a % in it encodes nothing', async () => {
+    const args = await readLocalAssets(
+      'edit',
+      edit(
+        { op: 'asset', url: 'https://example.com/100%ZZ.png' },
+        { op: 'asset', url: 'https://example.com/a%20b.png' },
+      ),
+      { roots: async () => [], fetch: async () => new Response(PNG) },
+      signal,
+    );
+    expect(filesOf(args, 0)[0]!.name).toBe('100%ZZ.png');
+    expect(filesOf(args, 1)[0]!.name).toBe('a b.png');
   });
 
   it('refuses a link inside the roots that leads outside them', async () => {

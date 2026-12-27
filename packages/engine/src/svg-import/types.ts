@@ -43,6 +43,13 @@ export interface ParseSvgOptions {
    * axes.
    */
   crop?: { x: number; y: number; width: number; height: number };
+  /**
+   * The most layers the document may become, the root frame included (default:
+   * no limit). They are counted as they are made, `<use>` copies included, and so
+   * are the elements that draw nothing, against a far higher limit: a small file
+   * that multiplies itself is refused (`SvgLayerLimitError`) before it is expanded.
+   */
+  maxLayers?: number;
 }
 
 export interface ParseSvgResult {
