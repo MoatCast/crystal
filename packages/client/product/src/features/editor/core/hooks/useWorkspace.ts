@@ -2,7 +2,7 @@ import { useCallback } from 'react';
 import type { ProjectId, TeamId, WorkspaceId } from '@repo/workspace';
 import {
   useProjects,
-  useRenameWorkspaceMutation,
+  useRenameWorkspaceInPlace,
   useWorkspaceCatalogState,
   useWorkspaceSummary,
 } from '@/features/workspace-catalog';
@@ -61,10 +61,10 @@ export function useWorkspaceName(workspaceId: string | null): {
     location?.kind === 'project'
       ? projects.data?.find((entry) => entry.id === location.projectId)?.name
       : undefined;
-  const { mutate: renameWorkspace } = useRenameWorkspaceMutation();
+  const renameWorkspace = useRenameWorkspaceInPlace();
   const rename = useCallback(
     (next: string) => {
-      if (id) renameWorkspace({ id, name: next });
+      if (id) renameWorkspace(id, next);
     },
     [id, renameWorkspace],
   );
